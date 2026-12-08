@@ -60,11 +60,13 @@ impl OddSocketsChannel {
             opts["filterExpression"] = json!(filter);
         }
 
-        let payload = json!({ "channel": self.name, "options": opts });
+        let payload = json!({ "channel": self.name, "options": opts.clone() });
         self.client
             .request("subscribe", payload, "subscribed", &self.name, 10)
             .await?;
 
+        // Re-sent with the same options after every reconnect.
+        self.client.remember_subscription(&self.name, opts);
         self.subscribed.store(true, Ordering::SeqCst);
         Ok(receiver)
     }

@@ -24,6 +24,16 @@ pub enum OddSocketsError {
     #[error("Authentication failed: {message}")]
     AuthenticationFailed { message: String },
 
+    /// Returned by a token provider to signal how long the SDK should wait
+    /// before retrying a failed mint, mirroring an HTTP 429 Retry-After
+    /// header. The SDK honors it when re-arming the token refresh loop;
+    /// without it, retries fall back to a 30s delay. (FEAT-2026-1004-0110)
+    #[error("Token mint retry-after {retry_after_seconds}s: {message}")]
+    TokenRetryAfter {
+        message: String,
+        retry_after_seconds: u64,
+    },
+
     /// Access to a channel was denied
     #[error("Channel access denied for '{channel}': {message}")]
     ChannelAccessDenied { channel: String, message: String },
@@ -134,6 +144,7 @@ impl OddSocketsError {
                 crate::types::error_codes::INVALID_CHANNEL_NAME
             }
             OddSocketsError::WebSocketError { .. } => crate::types::error_codes::WEBSOCKET_ERROR,
+            OddSocketsError::TokenRetryAfter { .. } => "TOKEN_RETRY_AFTER",
             OddSocketsError::HttpError { .. } => "HTTP_ERROR",
             OddSocketsError::JsonError { .. } => "JSON_ERROR",
             OddSocketsError::IoError { .. } => "IO_ERROR",
@@ -172,6 +183,8 @@ impl OddSocketsError {
                     _ => true,
                 }
             }
+            // A Retry-After mint failure is transient by definition.
+            OddSocketsError::TokenRetryAfter { .. } => true,
             OddSocketsError::JsonError { .. } => false,
             OddSocketsError::IoError { .. } => true,
             OddSocketsError::MessageTooLarge { .. } => false,
@@ -277,6 +290,11 @@ impl OddSocketsError {
                 "Verify the server endpoint is accessible",
                 "Try the request again",
                 "Check if the service is experiencing issues",
+            ],
+            OddSocketsError::TokenRetryAfter { .. } => vec![
+                "Wait the indicated retry-after interval before minting again",
+                "The SDK retries the refresh automatically",
+                "Check your token mint endpoint's rate limits",
             ],
             OddSocketsError::JsonError { .. } => vec![
                 "Check the data format being sent",

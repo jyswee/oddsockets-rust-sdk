@@ -16,6 +16,7 @@ use futures_util::stream::{SplitSink, StreamExt};
 use futures_util::SinkExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
@@ -94,6 +95,15 @@ struct Inner {
     token_expires_at: Mutex<Option<i64>>,
     /// Background auto-refresh task, aborted on disconnect.
     refresh_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Channels the app subscribed, with the options sent: re-sent after every
+    /// reconnect, because the worker forgets a connection's subscriptions.
+    subscriptions: Mutex<HashMap<String, Value>>,
+    /// Incremented per connection; a read pump only acts on its own generation.
+    generation: AtomicU64,
+    /// Set by disconnect(): a connection the app closed is not reconnected.
+    manual_disconnect: AtomicBool,
+    /// True while the background reconnect loop runs (one at a time).
+    reconnecting: AtomicBool,
 }
 
 /// The main OddSockets client.
@@ -130,6 +140,10 @@ impl OddSocketsClient {
                 current_token: Mutex::new(None),
                 token_expires_at: Mutex::new(None),
                 refresh_handle: Mutex::new(None),
+                subscriptions: Mutex::new(HashMap::new()),
+                generation: AtomicU64::new(0),
+                manual_disconnect: AtomicBool::new(false),
+                reconnecting: AtomicBool::new(false),
             }),
         })
     }
@@ -174,6 +188,7 @@ impl OddSocketsClient {
             }
         }
         *self.inner.state.lock().unwrap() = ConnectionState::Connecting;
+        self.inner.manual_disconnect.store(false, Ordering::SeqCst);
 
         // Step 0: in token mode, mint a fresh token before discovery so the
         // worker selection and handshake carry it. (FEAT-2026-0824-0040)
@@ -205,7 +220,11 @@ impl OddSocketsClient {
         };
 
         let (writer, reader) = ws_stream.split();
-        *self.inner.writer.lock().await = Some(writer);
+        // Retire the previous connection first so a client never holds two.
+        if let Some(mut old) = self.inner.writer.lock().await.replace(writer) {
+            let _ = old.send(WsMessage::Close(None)).await;
+        }
+        let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Arm the connect signal before the reader can complete it.
         let (tx, rx) = oneshot::channel();
@@ -214,12 +233,16 @@ impl OddSocketsClient {
         // Spawn the read pump.
         let inner = self.inner.clone();
         tokio::spawn(async move {
-            read_loop(inner, reader).await;
+            read_loop(inner, reader, generation).await;
         });
 
         let timeout_dur = self.inner.config.timeout.max(Duration::from_secs(15));
         match timeout(timeout_dur, rx).await {
             Ok(Ok(Ok(()))) => {
+                // A new connection starts with no subscriptions on the worker:
+                // send every one the app made again (none on a first connect),
+                // before the client reports Connected.
+                self.resubscribe_all().await;
                 *self.inner.state.lock().unwrap() = ConnectionState::Connected;
                 if self.is_token_mode() {
                     self.schedule_token_refresh();
@@ -241,6 +264,7 @@ impl OddSocketsClient {
 
     /// Disconnects from OddSockets and tears down the socket.
     pub async fn disconnect(&self) -> Result<()> {
+        self.inner.manual_disconnect.store(true, Ordering::SeqCst);
         *self.inner.state.lock().unwrap() = ConnectionState::Disconnected;
         // Stop the token auto-refresh task. (FEAT-2026-0824-0040)
         if let Some(handle) = self.inner.refresh_handle.lock().unwrap().take() {
@@ -399,6 +423,20 @@ impl OddSocketsClient {
         if !self.is_connected() {
             return Err(OddSocketsError::NotConnected);
         }
+        self.request_on_socket(event, payload, response_event, channel, timeout_secs)
+            .await
+    }
+
+    /// Like [`Self::request`] without the Connected check: used to re-subscribe
+    /// on a fresh connection before the client reports Connected.
+    async fn request_on_socket(
+        &self,
+        event: &str,
+        payload: Value,
+        response_event: &str,
+        channel: &str,
+        timeout_secs: u64,
+    ) -> Result<Value> {
         let key = format!("{}:{}", response_event, channel);
         let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().unwrap().insert(key.clone(), tx);
@@ -439,6 +477,62 @@ impl OddSocketsClient {
 
     pub(crate) fn drop_channel(&self, channel: &str) {
         self.inner.channels.lock().unwrap().remove(channel);
+        self.inner.subscriptions.lock().unwrap().remove(channel);
+    }
+
+    /// Records a successful subscription so it is re-sent after a reconnect.
+    pub(crate) fn remember_subscription(&self, channel: &str, options: Value) {
+        self.inner
+            .subscriptions
+            .lock()
+            .unwrap()
+            .insert(channel.to_string(), options);
+    }
+
+    async fn resubscribe_all(&self) {
+        let subs: Vec<(String, Value)> = self
+            .inner
+            .subscriptions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (channel, options) in subs {
+            let payload = json!({ "channel": channel, "options": options });
+            if self
+                .request_on_socket("subscribe", payload, "subscribed", &channel, 10)
+                .await
+                .is_err()
+            {
+                // Not subscribed on this connection: forget it so the app's next
+                // subscribe() goes through.
+                self.inner.subscriptions.lock().unwrap().remove(&channel);
+            }
+        }
+    }
+
+    /// Reconnects with exponential backoff after a drop, up to the configured
+    /// number of attempts. One loop at a time; stops if the app disconnects.
+    fn spawn_reconnect(inner: Arc<Inner>) {
+        if inner.reconnecting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tokio::spawn(async move {
+            let client = OddSocketsClient { inner: inner.clone() };
+            let attempts = inner.config.reconnect_attempts.max(1);
+            for attempt in 1..=attempts {
+                let delay = Duration::from_millis((1000u64 << (attempt - 1).min(5)).min(30_000));
+                tokio::time::sleep(delay).await;
+                if inner.manual_disconnect.load(Ordering::SeqCst) {
+                    break;
+                }
+                if client.connect().await.is_ok() {
+                    break;
+                }
+            }
+            inner.reconnecting.store(false, Ordering::SeqCst);
+        });
     }
 
     async fn send_frame(&self, frame: String) -> Result<()> {
@@ -478,14 +572,23 @@ impl OddSocketsClient {
         }
         let client = self.clone();
         let handle = tokio::spawn(async move {
+            // When a refresh fails, the retry delay (Retry-After hint or 30s
+            // fallback) replaces the normal lead-based delay for one pass.
+            // (FEAT-2026-1004-0110)
+            let mut next_delay_override: Option<u64> = None;
             loop {
                 let expiry = match *client.inner.token_expires_at.lock().unwrap() {
                     Some(e) => e,
                     None => break, // no expiry info -> cannot schedule
                 };
-                let lead = client.inner.config.token_refresh_lead_ms as i64;
-                let delay = (expiry - now_ms() - lead).max(1_000);
-                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                let delay = match next_delay_override.take() {
+                    Some(d) => d,
+                    None => {
+                        let lead = client.inner.config.token_refresh_lead_ms as i64;
+                        (expiry - now_ms() - lead).max(1_000) as u64
+                    }
+                };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
                 if !client.is_connected() {
                     break;
                 }
@@ -498,7 +601,33 @@ impl OddSocketsClient {
                             json!({ "expiresAt": expires_at }),
                         );
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        // Retry instead of abandoning: honor the provider's
+                        // Retry-After hint, fall back to 30s, and keep trying
+                        // while the worker's 90s stale-while-refresh grace
+                        // window is still open. (FEAT-2026-1004-0110)
+                        dispatch(
+                            &client.inner,
+                            "error",
+                            json!({ "message": format!("token refresh failed: {}", e) }),
+                        );
+                        dispatch(
+                            &client.inner,
+                            "token_refresh_failed",
+                            json!({ "message": e.to_string() }),
+                        );
+                        let retry_sec = match &e {
+                            OddSocketsError::TokenRetryAfter {
+                                retry_after_seconds, ..
+                            } if *retry_after_seconds > 0 => *retry_after_seconds,
+                            _ => 30,
+                        };
+                        let retry_ms = retry_sec * 1_000;
+                        if now_ms() + retry_ms as i64 >= expiry + 90_000 {
+                            break; // outside the grace window -> give up
+                        }
+                        next_delay_override = Some(retry_ms);
+                    }
                 }
             }
         });
@@ -561,8 +690,24 @@ impl OddSocketsClient {
 
 // ---- read pump -----------------------------------------------------------
 
-async fn read_loop(inner: Arc<Inner>, mut reader: futures_util::stream::SplitStream<WsStream>) {
-    while let Some(frame) = reader.next().await {
+async fn read_loop(
+    inner: Arc<Inner>,
+    mut reader: futures_util::stream::SplitStream<WsStream>,
+    generation: u64,
+) {
+    // The worker pings within pingInterval + pingTimeout (from its OPEN frame);
+    // no frame for that long means the connection is gone even if no error
+    // ever arrives (silent drop).
+    let mut read_window: Option<Duration> = None;
+    loop {
+        let next = match read_window {
+            Some(window) => match timeout(window, reader.next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+            None => reader.next().await,
+        };
+        let Some(frame) = next else { break };
         let text = match frame {
             Ok(WsMessage::Text(t)) => t,
             Ok(WsMessage::Binary(_)) | Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) => continue,
@@ -576,6 +721,13 @@ async fn read_loop(inner: Arc<Inner>, mut reader: futures_util::stream::SplitStr
         let engine_type = text.as_bytes()[0];
         match engine_type {
             b'0' => {
+                if let Ok(open) = serde_json::from_str::<Value>(&text[1..]) {
+                    let pi = open.get("pingInterval").and_then(Value::as_u64).unwrap_or(0);
+                    let pt = open.get("pingTimeout").and_then(Value::as_u64).unwrap_or(0);
+                    if pi > 0 && pt > 0 {
+                        read_window = Some(Duration::from_millis(pi + pt));
+                    }
+                }
                 // Engine.IO OPEN -> send Socket.IO CONNECT with auth. In token
                 // mode present the minted token instead of the API key so a
                 // refreshed token is picked up on the next (re)connect.
@@ -607,12 +759,21 @@ async fn read_loop(inner: Arc<Inner>, mut reader: futures_util::stream::SplitStr
         }
     }
 
+    // A pump whose connection has been replaced does nothing more.
+    if inner.generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
     *inner.state.lock().unwrap() = ConnectionState::Disconnected;
     // Unblock any pending connect waiter.
     if let Some(tx) = inner.connect_signal.lock().unwrap().take() {
         let _ = tx.send(Err(OddSocketsError::ConnectionFailed {
             message: "Socket closed before handshake completed".to_string(),
         }));
+        // The connect() that armed this signal reports the failure itself.
+        return;
+    }
+    if !inner.manual_disconnect.load(Ordering::SeqCst) {
+        OddSocketsClient::spawn_reconnect(inner);
     }
 }
 
@@ -848,5 +1009,214 @@ pub(crate) fn adapt_message(payload: &Value) -> Message {
         timestamp: chrono::Utc::now(),
         user_id,
         metadata: None,
+    }
+}
+
+#[cfg(test)]
+mod token_refresh_retry_tests {
+    //! Unit proof for FEAT-2026-1004-0110: the token-refresh loop retries a
+    //! failed mint honoring the provider's Retry-After hint (30s fallback)
+    //! instead of abandoning, bounded by the worker's 90s stale-while-refresh
+    //! grace window. Drives the REAL client refresh task.
+
+    use super::*;
+    use crate::types::{OddSocketsConfig, OddSocketsToken, TokenProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn mk_client(provider: TokenProvider) -> OddSocketsClient {
+        let config = OddSocketsConfig::builder_with_token_provider(provider)
+            .token_refresh_lead_ms(1_900)
+            .build()
+            .unwrap();
+        let client = OddSocketsClient::new(config).await.unwrap();
+        // The refresh loop only proceeds while connected; the loop never
+        // touches the (absent) socket on the failure path under test.
+        *client.inner.state.lock().unwrap() = ConnectionState::Connected;
+        client
+    }
+
+    fn arm(client: &OddSocketsClient, expires_at_ms: i64) {
+        *client.inner.token_expires_at.lock().unwrap() = Some(expires_at_ms);
+        client.schedule_token_refresh();
+    }
+
+    fn counting(client: &OddSocketsClient, event: &str) -> Arc<AtomicUsize> {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        client.on(event, move |_| {
+            n2.fetch_add(1, Ordering::SeqCst);
+        });
+        n
+    }
+
+    /// T1: provider fails twice with Retry-After=1s, then succeeds ->
+    /// 3 calls, 2 token_refresh_failed, 1 token_refreshed.
+    #[tokio::test]
+    async fn retries_honoring_retry_after_then_succeeds() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let provider = TokenProvider::new(move || {
+            let n = calls2.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if n <= 2 {
+                    Err(OddSocketsError::TokenRetryAfter {
+                        message: "mint 429".to_string(),
+                        retry_after_seconds: 1,
+                    })
+                } else {
+                    Ok(OddSocketsToken {
+                        token: "t".to_string(),
+                        exp: Some((now_ms() / 1000) + 3600),
+                        ..Default::default()
+                    })
+                }
+            })
+        });
+        let client = mk_client(provider).await;
+        let failed = counting(&client, "token_refresh_failed");
+        let refreshed = counting(&client, "token_refreshed");
+        arm(&client, now_ms() + 2_000);
+
+        tokio::time::sleep(Duration::from_millis(4_000)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "provider calls");
+        assert_eq!(failed.load(Ordering::SeqCst), 2, "token_refresh_failed");
+        assert_eq!(refreshed.load(Ordering::SeqCst), 1, "token_refreshed");
+    }
+
+    /// T2: provider fails without a Retry-After hint -> 1 call so far and the
+    /// loop re-armed on the 30s fallback (task still alive).
+    #[tokio::test]
+    async fn plain_failure_rearms_on_30s_fallback() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let provider = TokenProvider::new(move || {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(OddSocketsError::AuthenticationFailed {
+                    message: "mint down".to_string(),
+                })
+            })
+        });
+        let client = mk_client(provider).await;
+        let failed = counting(&client, "token_refresh_failed");
+        arm(&client, now_ms() + 2_000);
+
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "provider calls");
+        assert_eq!(failed.load(Ordering::SeqCst), 1, "token_refresh_failed");
+        let alive = client
+            .inner
+            .refresh_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| !h.is_finished())
+            .unwrap_or(false);
+        assert!(alive, "refresh loop should be re-armed (30s fallback)");
+    }
+
+    /// T3: token expired 120s ago (outside the 90s grace window) -> 1 call,
+    /// no re-arm (loop finished).
+    #[tokio::test]
+    async fn gives_up_outside_grace_window() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let provider = TokenProvider::new(move || {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(OddSocketsError::TokenRetryAfter {
+                    message: "mint 429".to_string(),
+                    retry_after_seconds: 1,
+                })
+            })
+        });
+        let client = mk_client(provider).await;
+        arm(&client, now_ms() - 120_000);
+
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "provider calls");
+        let finished = client
+            .inner
+            .refresh_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.is_finished())
+            .unwrap_or(true);
+        assert!(finished, "refresh loop should have given up");
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    //! BUG-2026-1208-0060 (Rust): after the connection drops, the client
+    //! reconnects on its own, its subscription comes back (exactly one copy of
+    //! a later message - two live connections would deliver two), and a manual
+    //! disconnect stays down. Runs against a real service when OS_KEY and
+    //! MANAGER (the manager URL) are set; skipped otherwise.
+
+    use super::*;
+    use crate::types::{PublishOptions, SubscribeOptions};
+
+    async fn mk(key: &str, manager: &str, user: &str) -> OddSocketsClient {
+        let config = OddSocketsConfig::builder(key)
+            .manager_url(manager)
+            .user_id(user)
+            .auto_connect(false)
+            .build()
+            .unwrap();
+        let client = OddSocketsClient::new(config).await.unwrap();
+        client.connect().await.unwrap();
+        client
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reconnects_after_a_drop() {
+        let (Ok(key), Ok(manager)) = (std::env::var("OS_KEY"), std::env::var("MANAGER")) else {
+            eprintln!("skipped: set OS_KEY and MANAGER");
+            return;
+        };
+        let run = format!("{:x}", now_ms());
+        let ch = format!("os-qa-regression-rust-drop-{run}");
+        let a = mk(&key, &manager, &format!("ra{run}")).await;
+        let b = mk(&key, &manager, &format!("rb{run}")).await;
+        let mut got = a.channel(&ch).subscribe(SubscribeOptions::default()).await.unwrap();
+        let _b_rx = b.channel(&ch).subscribe(SubscribeOptions::default()).await.unwrap();
+
+        // The connection goes away under A (close sent from under the client).
+        let gen_before = a.inner.generation.load(Ordering::SeqCst);
+        if let Some(mut w) = a.inner.writer.lock().await.take() {
+            let _ = w.send(WsMessage::Close(None)).await;
+        }
+        let mut back = false;
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if a.is_connected() && a.inner.generation.load(Ordering::SeqCst) > gen_before {
+                back = true;
+                break;
+            }
+        }
+        println!("RESULT drop: back={back} state={:?}", a.get_state());
+        assert!(back, "client reconnects after the drop");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        while got.try_recv().is_ok() {}
+        b.channel(&ch)
+            .publish(json!({"after": "drop"}), PublishOptions::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut copies = 0;
+        while got.try_recv().is_ok() {
+            copies += 1;
+        }
+        println!("RESULT copies after reconnect: {copies}");
+        assert_eq!(copies, 1, "one copy after the reconnect (subscription came back)");
+
+        a.disconnect().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        println!("RESULT manual: state={:?}", a.get_state());
+        assert!(!a.is_connected(), "manual disconnect stays down");
+        b.disconnect().await.unwrap();
     }
 }
